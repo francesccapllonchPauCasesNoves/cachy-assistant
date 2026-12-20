@@ -1,24 +1,8 @@
-# Secretos y configuración local
 .env
 .env.*
-config/settings.toml
-config/hermes/*.local.*
-
-# Entornos virtuales y caché de Python
-.venv/
-venv/
 __pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-
-# Datos locales y logs
+*.pyc
 *.db
-*.sqlite
-*.sqlite3
-*.log
-
-# Editores / SO
+install.sh
 .vscode/
 .idea/
-.DS_Store
