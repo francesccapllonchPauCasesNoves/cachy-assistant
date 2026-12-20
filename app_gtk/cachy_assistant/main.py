@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Aplicación nativa GTK4/libadwaita para Cachy Assistant (Fase 4: Chat + MCP solo lectura)."""
+"""Aplicación nativa GTK4/libadwaita para Cachy Assistant (Fase 4B: Notas + Router Multi-Agente)."""
 import json
+import os
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from gi.repository import Adw, GLib, Gtk
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT_DIR / "core"))
 MCP_SERVER = ROOT_DIR / "tools_mcp" / "server.py"
+ENV_FILE = ROOT_DIR / ".env"
 
 from cachy_core import AuditLogger, SecurityError, SecurityPolicy
 
@@ -50,6 +53,19 @@ OLLAMA_TOOLS = [
         },
     },
 ]
+
+
+def load_env_vars() -> dict:
+    """Carga claves desde ~/cachy-assistant/.env sin dependencias externas."""
+    data = dict(os.environ)
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            data.setdefault(k.strip(), v.strip().strip("\"\x27"))
+    return data
 
 
 def call_mcp_tool(name: str, arguments: dict) -> str:
@@ -103,6 +119,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.policy = SecurityPolicy()
         self.audit = AuditLogger()
         self.chat_history = []
+        self.env = load_env_vars()
 
         self.toast_overlay = Adw.ToastOverlay()
         toolbar = Adw.ToolbarView()
@@ -165,12 +182,24 @@ class MainWindow(Adw.ApplicationWindow):
         page_audit = self.stack.add_titled(scrolled_audit, "audit", "Auditoría")
         page_audit.set_icon_name("security-high-symbolic")
 
-        # --- Pestaña 3: Chat (Ollama + MCP solo lectura) ---
+        # --- Pestaña 3: Chat (Router multi-agente + MCP solo lectura) ---
         chat_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         chat_box.set_margin_top(12)
         chat_box.set_margin_bottom(12)
         chat_box.set_margin_start(12)
         chat_box.set_margin_end(12)
+
+        router_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        router_lbl = Gtk.Label(label="Motor IA:", xalign=0)
+        self.model_dropdown = Gtk.DropDown.new_from_strings([
+            "Automático (Nube → Local)",
+            "Solo Local (Ollama)",
+            "Solo Nube (OpenRouter)",
+        ])
+        self.model_dropdown.set_selected(1)  # Por defecto Solo Local
+        router_row.append(router_lbl)
+        router_row.append(self.model_dropdown)
+        chat_box.append(router_row)
 
         self.chat_view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.chat_view.set_margin_top(8)
@@ -200,7 +229,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.load_files()
         self.load_audit()
-        self._append_chat("Sistema", f"Conectado a Ollama local ({OLLAMA_MODEL}) con herramientas MCP de solo lectura.")
+        self._append_chat("Sistema", f"Listo. Router configurado (Local: {OLLAMA_MODEL} + MCP solo lectura).")
 
     def show_toast(self, message: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast(title=message, timeout=3))
@@ -273,10 +302,8 @@ class MainWindow(Adw.ApplicationWindow):
         adj = self.chat_scroll.get_vadjustment()
         adj.set_value(adj.get_upper())
 
-    def _post_ollama(self, messages: list, use_tools: bool = True) -> dict:
-        body = {"model": OLLAMA_MODEL, "messages": messages, "stream": False}
-        if use_tools:
-            body["tools"] = OLLAMA_TOOLS
+    def _post_ollama(self, messages: list) -> dict:
+        body = {"model": OLLAMA_MODEL, "messages": messages, "stream": False, "tools": OLLAMA_TOOLS}
         req = urllib.request.Request(
             OLLAMA_URL,
             data=json.dumps(body).encode("utf-8"),
@@ -285,16 +312,35 @@ class MainWindow(Adw.ApplicationWindow):
         with urllib.request.urlopen(req, timeout=120) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _post_openrouter(self, messages: list) -> str:
+        api_key = self.env.get("OPENROUTER_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("Falta OPENROUTER_API_KEY en ~/cachy-assistant/.env")
+        model = self.env.get("OPENROUTER_MODEL", "openrouter/free").strip()
+        body = {"model": model, "messages": messages}
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return (data.get("choices") or [{}])[0].get("message", {}).get("content", "(Sin respuesta)")
+
     def on_chat_send(self, _widget) -> None:
         prompt = self.chat_entry.get_text().strip()
         if not prompt:
             return
+        mode_idx = self.model_dropdown.get_selected()
         self.chat_entry.set_text("")
         self.chat_entry.set_sensitive(False)
         self.btn_send.set_sensitive(False)
         self._append_chat("Tú", prompt)
         self.chat_history.append({"role": "user", "content": prompt})
-        self.audit.log("gtk_chat", "prompt", "allowed", OLLAMA_MODEL, {"chars": len(prompt)})
+        self.audit.log("gtk_chat", "prompt", "allowed", f"mode_{mode_idx}", {"chars": len(prompt)})
         self.load_audit()
 
         sys_msg = {
@@ -303,38 +349,49 @@ class MainWindow(Adw.ApplicationWindow):
         }
         messages = [sys_msg] + list(self.chat_history[-10:])
 
-        def worker():
-            try:
-                for _ in range(4):
-                    data = self._post_ollama(messages, use_tools=True)
-                    msg = data.get("message") or {}
-                    tool_calls = msg.get("tool_calls") or []
-                    if not tool_calls:
-                        raw_text = msg.get("content") or ""
-                        rescued = extract_tool_call(raw_text)
-                        if rescued:
-                            fn_name, fn_args = rescued
-                            GLib.idle_add(self._append_chat, "MCP", f"Ejecutando {fn_name}({fn_args})...")
-                            result = call_mcp_tool(fn_name, fn_args)
-                            messages.append({"role": "assistant", "content": raw_text})
-                            messages.append({"role": "tool", "content": result})
-                            continue
-                        reply = raw_text or "(Sin respuesta)"
-                        GLib.idle_add(self._on_chat_reply, reply, True)
-                        return
-                    messages.append(msg)
-                    for call in tool_calls:
-                        fn = call.get("function") or {}
-                        fn_name = fn.get("name", "")
-                        fn_args = fn.get("arguments") or {}
-                        if isinstance(fn_args, str):
-                            fn_args = json.loads(fn_args)
+        def run_local():
+            for _ in range(4):
+                data = self._post_ollama(messages)
+                msg = data.get("message") or {}
+                tool_calls = msg.get("tool_calls") or []
+                if not tool_calls:
+                    raw_text = msg.get("content") or ""
+                    rescued = extract_tool_call(raw_text)
+                    if rescued:
+                        fn_name, fn_args = rescued
                         GLib.idle_add(self._append_chat, "MCP", f"Ejecutando {fn_name}({fn_args})...")
                         result = call_mcp_tool(fn_name, fn_args)
+                        messages.append({"role": "assistant", "content": raw_text})
                         messages.append({"role": "tool", "content": result})
-                GLib.idle_add(self._on_chat_reply, "Se alcanzó el límite de llamadas MCP en este turno.", True)
+                        continue
+                    return raw_text or "(Sin respuesta)"
+                messages.append(msg)
+                for call in tool_calls:
+                    fn = call.get("function") or {}
+                    fn_name = fn.get("name", "")
+                    fn_args = fn.get("arguments") or {}
+                    if isinstance(fn_args, str):
+                        fn_args = json.loads(fn_args)
+                    GLib.idle_add(self._append_chat, "MCP", f"Ejecutando {fn_name}({fn_args})...")
+                    result = call_mcp_tool(fn_name, fn_args)
+                    messages.append({"role": "tool", "content": result})
+            return "Se alcanzó el límite de llamadas MCP en este turno."
+
+        def worker():
+            try:
+                if mode_idx == 2:  # Solo Nube
+                    reply = self._post_openrouter(messages)
+                elif mode_idx == 0:  # Automático (Nube -> Local)
+                    try:
+                        reply = self._post_openrouter(messages)
+                    except Exception as cloud_err:
+                        GLib.idle_add(self._append_chat, "Router", f"Nube no disponible ({cloud_err}), usando Ollama local...")
+                        reply = run_local()
+                else:  # Solo Local
+                    reply = run_local()
+                GLib.idle_add(self._on_chat_reply, reply, True)
             except Exception as e:
-                GLib.idle_add(self._on_chat_reply, f"Error conectando con Ollama/MCP: {e}", False)
+                GLib.idle_add(self._on_chat_reply, f"Error conectando con el motor IA: {e}", False)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -352,31 +409,50 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_request_create_note(self, _btn) -> None:
         dialog = Adw.AlertDialog(
-            heading="Aprobación manual requerida",
-            body="¿Permites crear el archivo nota_aprobada.txt dentro de safe_work?",
+            heading="Crear nota en safe_work",
+            body="Indica el nombre del archivo y su contenido. Requiere tu aprobación manual.",
         )
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        name_entry = Gtk.Entry(placeholder_text="Nombre (ej: ideas.txt)", text="nota.txt")
+        content_view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        content_view.set_size_request(-1, 90)
+        content_view.get_buffer().set_text("Nueva nota creada desde Cachy Assistant.")
+        sc = Gtk.ScrolledWindow()
+        sc.set_child(content_view)
+        sc.set_size_request(-1, 90)
+        form.append(name_entry)
+        form.append(sc)
+        dialog.set_extra_child(form)
+
         dialog.add_response("cancel", "Cancelar")
-        dialog.add_response("approve", "Aprobar")
+        dialog.add_response("approve", "Aprobar y guardar")
         dialog.set_response_appearance("approve", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
-        dialog.connect("response", self._on_create_note_response)
+
+        def on_resp(_dlg, response: str):
+            fname = name_entry.get_text().strip() or "nota.txt"
+            buf = content_view.get_buffer()
+            body = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            self._on_create_note_response(response, fname, body)
+
+        dialog.connect("response", on_resp)
         dialog.present(self)
 
-    def _on_create_note_response(self, _dialog, response: str) -> None:
+    def _on_create_note_response(self, response: str, fname: str, body: str) -> None:
         if response != "approve":
-            self.audit.log("gtk_app", "create_note", "denied", "nota_aprobada.txt", {"reason": "Rechazado por el usuario"})
+            self.audit.log("gtk_app", "create_note", "denied", fname, {"reason": "Rechazado por el usuario"})
             self.load_audit()
             self.show_toast("Acción cancelada y registrada en Auditoría")
             return
         try:
-            target = self.policy.validate_path("nota_aprobada.txt")
-            target.write_text("Archivo creado tras aprobación manual en Cachy Assistant.\n", encoding="utf-8")
+            target = self.policy.validate_path(fname)
+            target.write_text(body + "\n", encoding="utf-8")
             self.audit.log("gtk_app", "create_note", "allowed", str(target), {"approved": True})
             self.load_files()
-            self.show_toast("nota_aprobada.txt guardado en safe_work")
+            self.show_toast(f"{target.name} guardado en safe_work")
         except SecurityError as e:
-            self.audit.log("gtk_app", "create_note", "denied", "nota_aprobada.txt", {"reason": str(e)})
+            self.audit.log("gtk_app", "create_note", "denied", fname, {"reason": str(e)})
             self.show_toast(f"Bloqueado: {e}")
         self.load_audit()
 
