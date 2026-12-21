@@ -46,7 +46,7 @@ cachy-assistant/
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/frcapllonchpaucasesnoves/cachy-assistant.git
+git clone https://github.com/francesccapllonchpaucasesnoves/cachy-assistant.git
 cd cachy-assistant
 ```
 
