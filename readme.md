@@ -46,7 +46,7 @@ cachy-assistant/
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/cachy-assistant.git
+git clone https://github.com/frcapllonchpaucasesnoves/cachy-assistant.git
 cd cachy-assistant
 ```
 
@@ -132,6 +132,3 @@ Copy and paste the prompt below into your favorite AI assistant (ChatGPT, Gemini
 > 2. Why this architecture is safer than giving an AI unrestricted terminal access.
 > 3. Step-by-step how to install, configure (including the optional `.env` file), and test the app on my Linux machine.
 
-## License
-
-This project is open source. Feel free to add a `LICENSE` file (e.g., MIT) to specify terms of use.
